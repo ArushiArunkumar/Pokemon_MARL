@@ -1,31 +1,48 @@
 """
 custom_pokemon_env.py
 
-Gym wrapper around poke-env battles.
+Gym wrapper around poke-env battles for MARL Pokemon training.
 
-This implementation is a robust, practical template:
-- Implements Gym API (reset, step, render)
-- Uses StateEncoder.encode(battle) to produce observations
-- Uses RewardShaper.compute(battle) to compute reward
-- Includes action mapping (move indices / switch indices) and an action mask helper
-- Contains clearly marked sections where poke-env-specific integration must be added
+This implementation provides:
+- Gym API (reset, step, render)
+- StateEncoder.encode(battle) for observations
+- RewardShaper.compute(battle) for rewards
+- RL-controlled players that accept external actions
+- Multi-agent battle simulation
 
-Usage notes:
-- Drop this file into env/ and import as `from env.custom_pokemon_env import CustomPokemonEnv`
-- For initial development you can use the "mock mode" (no poke-env) by creating the env with mock=True.
-- When you're ready to plug into your poke-env Player/Battle API, fill the two integration methods:
-    - _start_new_battle()  -> should create a new battle instance and return it
-    - _advance_battle(action_cmd, opponent_cmd) -> should apply actions to the battle and progress the simulation
-
-I intentionally left the poke-env calls as small, easy-to-find TODO blocks so you can adapt to your installed poke-env (0.4.x).
+Usage:
+- Create env = CustomPokemonEnv(opponent=SomeAgent())
+- env.reset() starts a new battle
+- env.step(action) advances the battle
 """
 
-from typing import Any, Dict, List, Optional, Tuple
-import gym
+from typing import Any, Dict, List, Optional, Tuple, Union
+import gymnasium as gym
 import numpy as np
-from gym import spaces
-import time
+from gymnasium import spaces
+import asyncio
 import logging
+from concurrent.futures import ThreadPoolExecutor
+import threading
+
+# Poke-env imports
+from poke_env import Player, RandomPlayer, MaxBasePowerPlayer
+
+# Import BattleOrder with fallbacks
+try:
+    from poke_env.player.battle_order import BattleOrder
+except ImportError:
+    try:
+        from poke_env.environment import BattleOrder
+    except ImportError:
+        try:
+            from poke_env import BattleOrder
+        except ImportError:
+            # Fallback - this should not happen with proper poke-env installation
+            import logging
+            logger = logging.getLogger(__name__)
+            logger.error("Could not import BattleOrder from any location - poke-env may not be properly installed")
+            raise ImportError("BattleOrder not found - check poke-env installation")
 
 # Local project imports
 from env.state_encoder import StateEncoder
@@ -35,162 +52,308 @@ logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
 
+class RLPlayer(Player):
+    """
+    A poke-env Player that can be controlled by an external RL agent.
+
+    This player waits for actions from an external source instead of
+    making decisions internally.
+    """
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.pending_action = None
+        self.action_ready = threading.Event()
+        self.battle_started = False
+
+    def choose_move(self, battle) -> BattleOrder:
+        """
+        Called by poke-env when it's this player's turn to act.
+        Waits for external action to be set.
+        """
+        logger.debug(f"{self.player_id} waiting for action...")
+
+        # Wait for action to be set externally
+        self.action_ready.wait(timeout=30.0)  # 30 second timeout
+
+        if self.action_ready.is_set():
+            action = self.pending_action
+            self.pending_action = None
+            self.action_ready.clear()
+            logger.debug(f"{self.player_id} executing action: {action}")
+            return action
+        else:
+            # Timeout - choose random action
+            logger.warning(f"{self.player_id} action timeout - choosing random")
+            return self.choose_random_move(battle)
+
+    def set_action(self, action: Union[BattleOrder, int, str]):
+        """
+        Set the next action for this player.
+        Called externally by the RL environment.
+        """
+        self.pending_action = action
+        self.action_ready.set()
+
+    def choose_random_move(self, battle):
+        """Fallback random action selection."""
+        available_moves = [move for move in battle.available_moves if move]
+        available_switches = [switch for switch in battle.available_switches if switch]
+
+        if available_moves and np.random.random() < 0.8:  # 80% chance to move
+            return BattleOrder(available_moves[np.random.randint(len(available_moves))])
+        elif available_switches:
+            return BattleOrder(available_switches[np.random.randint(len(available_switches))])
+        else:
+            return BattleOrder(available_moves[0] if available_moves else self.choose_default_move(battle))
+
+    def choose_default_move(self, battle):
+        """Last resort action."""
+        if battle.available_moves:
+            return BattleOrder(battle.available_moves[0])
+        return BattleOrder("struggle")
+
+
+class OpponentWrapperPlayer(Player):
+    """
+    Wrapper to make any agent compatible with poke-env Player interface.
+    """
+
+    def __init__(self, agent, **kwargs):
+        super().__init__(**kwargs)
+        self.agent = agent
+
+    def choose_move(self, battle) -> BattleOrder:
+        """
+        Get action from the wrapped agent.
+        """
+        try:
+            # Convert battle to action indices that the agent expects
+            legal_actions = self._get_legal_action_indices(battle)
+            action_idx = self.agent.choose_action(battle, legal_actions=legal_actions)
+
+            # Convert action index back to BattleOrder
+            return self._action_index_to_battle_order(action_idx, battle)
+        except Exception as e:
+            logger.exception(f"Opponent agent error: {e}")
+            return self.choose_random_move(battle)
+
+    def _get_legal_action_indices(self, battle):
+        """Get legal action indices for current battle state."""
+        legal_indices = []
+
+        # Add move indices (0-3)
+        available_moves = battle.available_moves
+        for i in range(min(4, len(available_moves))):
+            if available_moves[i] and available_moves[i].current_pp > 0:
+                legal_indices.append(i)
+
+        # Add switch indices (4-9)
+        available_switches = battle.available_switches
+        for i in range(min(6, len(available_switches))):
+            if available_switches[i] and not available_switches[i].fainted:
+                legal_indices.append(4 + i)
+
+        return legal_indices if legal_indices else list(range(10))  # fallback
+
+    def _action_index_to_battle_order(self, action_idx: int, battle):
+        """Convert action index to BattleOrder."""
+        if action_idx < 4:  # Move
+            available_moves = battle.available_moves
+            if action_idx < len(available_moves) and available_moves[action_idx]:
+                return BattleOrder(available_moves[action_idx])
+        else:  # Switch
+            switch_idx = action_idx - 4
+            available_switches = battle.available_switches
+            if switch_idx < len(available_switches) and available_switches[switch_idx]:
+                return BattleOrder(available_switches[switch_idx])
+
+        # Fallback to random valid action
+        return self.choose_random_move(battle)
+
+
 class CustomPokemonEnv(gym.Env):
     """
-    Gym environment wrapper that runs 1 Pokémon battle per episode.
+    Gym environment wrapper for Pokemon battles using poke-env.
 
-    Initialization:
-        env = CustomPokemonEnv(opponent=SomeAgent(), max_turns=200, mock=False)
+    This environment runs 1 Pokemon battle per episode, where the RL agent
+    controls one player and faces an opponent agent.
 
-    - opponent: object implementing choose_action(battle) -> an action index or command
-    - mock: if True, environment will not require poke-env and will return dummy observations (useful for unit testing)
+    Args:
+        opponent: Agent that controls the opposing player
+        max_turns: Maximum turns before episode terminates
+        mock: If True, runs without poke-env (for testing)
+        battle_format: Pokemon battle format (default: "gen8randombattle")
     """
 
     metadata = {"render.modes": ["human"]}
 
-    def __init__(self, opponent: Any, max_turns: int = 200, mock: bool = False):
+    def __init__(self, opponent: Any, max_turns: int = 200, mock: bool = True,
+                 battle_format: str = "gen8randombattle"):
         super().__init__()
 
         self.encoder = StateEncoder()
         self.reward_shaper = RewardShaper()
 
-        # Action space design:
-        # - indices 0..3 => moves 0..3
-        # - indices 4..9 => switches 0..5  (switch indices are relative to team slots 0..5)
-        # You can change this if you prefer a different mapping.
+        # Action space: 4 moves + 6 switches
         self.num_moves = 4
         self.num_switches = 6
         self.action_space = spaces.Discrete(self.num_moves + self.num_switches)
 
-        # Observation space is the vector from StateEncoder
+        # Observation space from StateEncoder
         obs_dim = self.encoder.observation_size()
         self.observation_space = spaces.Box(low=-np.inf, high=np.inf, shape=(obs_dim,), dtype=np.float32)
 
-        # Opponent is any object with a .choose_action(battle, legal_actions) method (see baseline_agents.py)
-        self.opponent = opponent
-
+        # Episode parameters
         self.max_turns = int(max_turns)
         self.turn_count = 0
-
-        # poke-env battle holder (type depends on poke-env)
-        self.current_battle = None
-
-        # mock mode (no poke-env) for unit testing
         self.mock = bool(mock)
 
-        # Last info recorded (for debugging / render)
-        self._last_info: Dict[str, Any] = {}
+        # Players (initialized after mock is set)
+        self.rl_player = RLPlayer(battle_format=battle_format, start_listening=not self.mock)
+        self.opponent = opponent
+        self.battle_format = battle_format
 
-        # If you want to use stochastic opponents from a pool, you can update self.opponent on the fly
-        # Example: self.opponent = random.choice(opponent_pool)
-        logger.info("CustomPokemonEnv initialized (mock=%s)", self.mock)
+        # Battle state
+        self.current_battle = None
+        self._last_info: Dict[str, Any] = {}
+        self._last_reward = 0.0
+        self._last_done = False
+
+        # Threading for async battle handling
+        self.executor = ThreadPoolExecutor(max_workers=1)
+
+        logger.info(f"CustomPokemonEnv initialized (mock={self.mock}, format={battle_format})")
 
     # -------------------------
     # Gym API: reset, step, render
     # -------------------------
-    def reset(self) -> np.ndarray:
+    def reset(self, *, seed: Optional[int] = None, options: Optional[Dict[str, Any]] = None) -> Tuple[np.ndarray, Dict[str, Any]]:
         """
         Reset environment and start a fresh battle.
 
+        Args:
+            seed: Random seed for reproducibility
+            options: Additional options for reset
+
         Returns:
-            obs (np.ndarray): initial encoded observation
+            observation: Initial encoded observation
+            info: Additional information
         """
         self.turn_count = 0
         self._last_info = {}
+        self._last_reward = 0.0
+        self._last_done = False
 
         if self.mock:
-            # return a zeros vector so training infrastructure can be tested without poke-env
-            return np.zeros(self.observation_space.shape, dtype=np.float32)
+            # Mock mode for testing
+            obs = np.zeros(self.observation_space.shape, dtype=np.float32)
+            return obs, {}
 
-        # === POKE-ENV INTEGRATION: start a new battle and assign to self.current_battle ===
-        # TODO: Replace the following placeholder with the correct poke-env API for starting a battle.
-        # Typical approach with poke-env 0.4.x:
-        #   - create two Player objects (one for learner, one for opponent)
-        #   - call player1.battle_against(player2, n_battles=1) OR use play_against/similar
-        #   - to integrate with Gym you will likely want to run the battle step-by-step:
-        #       - create the poke-env Battle object (or player) and keep it in self.current_battle
-        #       - return encoder.encode(self.current_battle) as initial obs
-        #
-        # For now we leave a NotImplementedError to remind you to plug this in.
-        # Example pseudo-call (NOT guaranteed to exist in your exact version):
-        # self.current_battle = poke_env_player.start_battle()
-        #
-        # After plugging this in, return: obs = self.encoder.encode(self.current_battle)
-        #
-        # If you're unsure which exact poke-env function to call:
-        #  - Inspect `poke_env.player.player.Player` in your venv:
-        #      python -c "import inspect, poke_env; import poke_env.player.player as P; print(inspect.getsource(P.Player))"
-        raise NotImplementedError(
-            "Please implement _start_new_battle() using your installed poke-env version. See file comments for guidance."
-        )
+        # Reset battle state
+        self.current_battle = None
 
-    def step(self, action: int) -> Tuple[np.ndarray, float, bool, Dict[str, Any]]:
+        # Create opponent player based on opponent type
+        if hasattr(self.opponent, 'player'):  # If opponent is already a Player
+            opponent_player = self.opponent.player
+        elif isinstance(self.opponent, Player):
+            opponent_player = self.opponent
+        else:
+            # Create a wrapper player for the opponent agent
+            opponent_player = OpponentWrapperPlayer(self.opponent, battle_format=self.battle_format, start_listening=not self.mock)
+
+        try:
+            # Start battle between RL player and opponent
+            logger.info("Starting new battle...")
+            battle_result = asyncio.run(self._start_battle(opponent_player))
+
+            if battle_result and hasattr(battle_result, 'battle'):
+                self.current_battle = battle_result.battle
+                obs = self.encoder.encode(self.current_battle)
+                logger.info("Battle started successfully")
+                return obs, {"battle_started": True}
+            else:
+                logger.error("Failed to start battle")
+                obs = np.zeros(self.observation_space.shape, dtype=np.float32)
+                return obs, {"error": "Failed to start battle"}
+
+        except Exception as e:
+            logger.exception(f"Error starting battle: {e}")
+            obs = np.zeros(self.observation_space.shape, dtype=np.float32)
+            return obs, {"error": str(e)}
+
+    async def _start_battle(self, opponent_player):
+        """Start a battle asynchronously."""
+        try:
+            # Use poke-env's battle_against method
+            result = await self.rl_player.battle_against(opponent_player, n_battles=1)
+            return result
+        except Exception as e:
+            logger.exception(f"Error in _start_battle: {e}")
+            return None
+
+    def step(self, action: int) -> Tuple[np.ndarray, float, bool, bool, Dict[str, Any]]:
         """
         Execute one step in the environment.
 
-        The intended semantics:
-         - RL agent chooses `action` (int)
-         - Convert to an action command (e.g., "move 1" or "switch 2")
-         - Query opponent for its action (opponent.choose_action(battle, legal_actions))
-         - Apply both actions to the poke-env battle and advance until next decision point
-         - Compute reward, done, info, and return encoded observation
+        Args:
+            action: Action index (0-9: 0-3 moves, 4-9 switches)
 
-        Note: poke-env battle progression may produce multiple internal events per RL step;
-        the wrapper should advance the battle until the next decision point for the RL player.
+        Returns:
+            (obs, reward, terminated, truncated, info)
         """
         if self.mock:
-            # Simple mock step for unit tests
+            # Mock step for testing
             self.turn_count += 1
             obs = np.zeros(self.observation_space.shape, dtype=np.float32)
             reward = 0.0
-            done = self.turn_count >= self.max_turns
+            terminated = False  # Mock battles don't terminate
+            truncated = self.turn_count >= self.max_turns
             info = {"mock": True, "turn": self.turn_count}
-            return obs, reward, done, info
+            return obs, reward, terminated, truncated, info
 
         if self.current_battle is None:
             raise RuntimeError("Environment.step called before reset() — call reset() to start a battle.")
 
-        # convert action index to a command understood by poke-env / your opponent
-        action_cmd = self._action_to_command(action)
-
-        # Determine legal actions for the current battle and agent
+        # Validate action
         legal_actions = self._get_legal_action_indices(self.current_battle)
-
-        # If chosen action is illegal, handle it (option A: map to a random legal action; option B: penalize)
         if action not in legal_actions:
-            logger.debug("Chosen action %s is illegal. Mapping to a random legal action.", action)
-            action = int(np.random.choice(list(legal_actions)))
-            action_cmd = self._action_to_command(action)
+            logger.debug(f"Illegal action {action}, using random legal action")
+            action = np.random.choice(legal_actions) if legal_actions else 0
 
-        # Ask opponent for its action. Opponent must implement choose_action(battle, legal_indices) -> int or command
-        opponent_action = None
-        try:
-            opponent_action = self.opponent.choose_action(self.current_battle, legal_actions=self._get_legal_action_indices_for_opponent())
-        except Exception as e:
-            logger.exception("Opponent choose_action failed: %s", e)
-            # fallback to a random legal action for opponent
-            opponent_action = int(np.random.choice(list(self._get_legal_action_indices_for_opponent())))
+        # Convert action to BattleOrder
+        battle_order = self._action_index_to_battle_order(action, self.current_battle)
 
-        # === POKE-ENV INTEGRATION: apply actions to the battle and advance simulation ===
-        # TODO: Replace the following placeholder with the correct poke-env calls to apply both actions and advance the battle.
-        # Typical steps (pseudo-code):
-        #   - translate action_cmd/opponent_action -> poke-env move/switch commands
-        #   - apply them to the battle (e.g., battle.apply_move(player_id, move_id) or similar)
-        #   - advance the battle until the next decision for the RL player OR until battle ends
-        #   - update self.current_battle accordingly
-        #
-        # Example pseudo-call (replace with real API):
-        # self._apply_commands_and_advance(action_cmd, opponent_action)
-        #
-        # After this, compute:
-        # obs = self.encoder.encode(self.current_battle)
-        # reward = self.reward_shaper.compute(self.current_battle)
-        # done = self.current_battle.over or (self.turn_count >= self.max_turns)
-        #
-        # Return (obs, reward, done, info)
-        raise NotImplementedError(
-            "Please implement action application and battle advancement using poke-env. See code comments for guidance."
-        )
+        # Set action for RL player
+        self.rl_player.set_action(battle_order)
+
+        # The battle should automatically progress when both players have chosen
+        # Wait a bit for battle to update
+        import time
+        time.sleep(0.1)
+
+        # Check if battle is over
+        terminated = self.current_battle.finished  # Battle naturally ended
+        truncated = self.turn_count >= self.max_turns  # Hit turn limit
+
+        # Compute reward and observation
+        reward = self.reward_shaper.compute(self.current_battle, self._last_reward)
+        obs = self.encoder.encode(self.current_battle)
+
+        # Update counters
+        self.turn_count += 1
+        self._last_reward = reward
+        self._last_done = terminated or truncated
+
+        info = {
+            "turn": self.turn_count,
+            "battle_finished": self.current_battle.finished,
+            "winner": getattr(self.current_battle, 'winner', None),
+            "terminated": terminated,
+            "truncated": truncated
+        }
+
+        return obs, reward, terminated, truncated, info
 
     def render(self, mode="human"):
         """
@@ -221,72 +384,66 @@ class CustomPokemonEnv(gym.Env):
     # -------------------------
     # Helper / adapter methods
     # -------------------------
-    def _action_to_command(self, action: int) -> Dict[str, Any]:
+    def _action_index_to_battle_order(self, action: int, battle):
         """
-        Convert integer action into a small JSON-like command for your battle driver.
+        Convert action index to poke-env BattleOrder.
+
+        Args:
+            action: Action index (0-3: moves, 4-9: switches)
+            battle: Current battle state
 
         Returns:
-            {'type': 'move', 'move_index': i} or {'type': 'switch', 'switch_index': i}
+            BattleOrder for poke-env
         """
-        if action < self.num_moves:
-            return {"type": "move", "move_index": int(action)}
-        else:
-            return {"type": "switch", "switch_index": int(action - self.num_moves)}
+        if action < self.num_moves:  # Move action
+            available_moves = battle.available_moves
+            if action < len(available_moves) and available_moves[action]:
+                return BattleOrder(available_moves[action])
+            else:
+                # Fallback to first available move
+                for move in available_moves:
+                    if move and move.current_pp > 0:
+                        return BattleOrder(move)
 
-    def _get_legal_action_indices(self, battle) -> set:
-        """
-        Return a set of legal action indices for the RL-controlled player in the current battle.
+        else:  # Switch action
+            switch_idx = action - self.num_moves
+            available_switches = battle.available_switches
+            if switch_idx < len(available_switches) and available_switches[switch_idx]:
+                return BattleOrder(available_switches[switch_idx])
+            else:
+                # Fallback to first available switch
+                for switch in available_switches:
+                    if switch and not switch.fainted:
+                        return BattleOrder(switch)
 
-        NOTE: The exact way to extract legal moves from the poke-env Battle depends on the version.
-        Typical approach:
-          - Inspect battle.available_moves or battle.active_pokemon.moves (with remaining PP)
-          - For switches, identify team slots with non-fainted mons different from active slot.
+        # Ultimate fallback
+        return BattleOrder(battle.available_moves[0] if battle.available_moves else "struggle")
 
-        For now, we implement a conservative heuristic:
-          - allow moves 0..(num_moves-1)
-          - allow switches 0..(num_switches-1)
-        Replace with real legal-checking code for better learning.
+    def _get_legal_action_indices(self, battle) -> list:
         """
-        # conservative: allow everything (user should replace with real legal mask)
-        return set(range(self.action_space.n))
+        Return list of legal action indices for the current battle state.
 
-    def _get_legal_action_indices_for_opponent(self) -> set:
+        Returns:
+            List of legal action indices (0-9)
         """
-        Return legal action indices for the opponent.
-        For now, assume opponent has the same action space layout.
-        """
-        return set(range(self.action_space.n))
+        legal_indices = []
 
-    # -------------------------
-    # Utility methods for integrating with poke-env
-    # -------------------------
-    # The following functions are illustrative; implement them using the
-    # poke-env API available in your environment (v0.4.x).
-    def _start_new_battle(self):
-        """
-        Replace this with code that uses poke-env Player(s) to create/start a battle,
-        and return the battle object that your StateEncoder expects.
+        # Check available moves (indices 0-3)
+        available_moves = battle.available_moves
+        for i in range(min(self.num_moves, len(available_moves))):
+            if available_moves[i] and available_moves[i].current_pp > 0:
+                legal_indices.append(i)
 
-        Example sketch (NOT exact code):
-            from poke_env.player.player import Player
-            from poke_env.player.random_player import RandomPlayer
-            my_player = RLPlayer()   # subclass Player that can accept external actions
-            opp = RandomPlayer()
-            # start a single battle and return the battle object (cast to appropriate type)
-            my_player.battle_against(opp, n_battles=1)
-            # You will need to capture the Battle object reference and store it in self.current_battle
-        """
-        raise NotImplementedError("_start_new_battle should be implemented with poke-env.")
+        # Check available switches (indices 4-9)
+        available_switches = battle.available_switches
+        for i in range(min(self.num_switches, len(available_switches))):
+            if available_switches[i] and not available_switches[i].fainted:
+                legal_indices.append(self.num_moves + i)
 
-    def _apply_commands_and_advance(self, my_cmd: Dict[str, Any], opp_cmd: Dict[str, Any]):
-        """
-        Apply the actions to the current battle and advance its state.
+        # If no legal actions, allow all (fallback)
+        return legal_indices if legal_indices else list(range(self.action_space.n))
 
-        The exact implementation depends on how you represent/drive the battle.
-        If using a 'controller' Player that listens to external commands, this should:
-            - send my_cmd to the player's queue
-            - send opp_cmd to opponent's queue
-            - advance the battle until next decision point or until battle ends
-            - update self.current_battle
-        """
-        raise NotImplementedError("_apply_commands_and_advance should be implemented with poke-env.")
+    def close(self):
+        """Clean up resources."""
+        if hasattr(self, 'executor'):
+            self.executor.shutdown(wait=True)

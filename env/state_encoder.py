@@ -11,8 +11,19 @@ The design focuses on:
 """
 
 import numpy as np
-from poke_env.environment.move import Move
-from poke_env.environment.pokemon import Pokemon
+
+# Try different import paths for Pokemon and Move classes
+try:
+    from poke_env.battle.pokemon import Pokemon
+    from poke_env.battle.move import Move
+except ImportError:
+    try:
+        from poke_env.environment import Pokemon, Move
+    except ImportError:
+        # Fallback - define as Any for type hints
+        from typing import Any
+        Pokemon = Any
+        Move = Any
 
 
 class StateEncoder:
